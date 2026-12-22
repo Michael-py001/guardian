@@ -6,6 +6,12 @@ All notable changes to Guardian.
 
 ### Features
 
+- **tray:** add pause toggle, guarded process list, and left-click show (`5652b06`)
+
+## 0.4.0 - 2026-11-26
+
+### Features
+
 - **changelog:** generate from tags and conventional commits (`87b42ab`)
 - **mac:** build and release macOS binaries (`5ae1ac4`)
 
