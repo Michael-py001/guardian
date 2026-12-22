@@ -10,14 +10,14 @@ use eframe::egui;
 use engine::{CrashEntry, EntryStatus, ProcessConfig, RunningProcess, StatusSink, Watcher};
 #[cfg(windows)]
 use raw_window_handle::HasWindowHandle;
-use rfd::FileDialog;
+use rfd::{FileDialog, MessageButtons, MessageDialog, MessageLevel};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(windows)]
 use std::sync::atomic::AtomicIsize;
 use std::sync::{Arc, Mutex};
-use tray_icon::menu::{Menu, MenuEvent, MenuItem};
-use tray_icon::{TrayIcon, TrayIconBuilder};
+use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use ui::ground;
 use ui_strings::{Lang, Settings, Theme, strings};
 
@@ -91,9 +91,59 @@ static MAIN_CTX: Mutex<Option<egui::Context>> = Mutex::new(None);
 /// Hidden-to-tray state, read by `update()` to decide whether to keep rendering.
 static WINDOW_HIDDEN: AtomicBool = AtomicBool::new(false);
 
-/// Set by the tray autostart click; `update()` refreshes the menu label on its
-/// next frame (when the window is shown again after being hidden).
+/// Set by the tray autostart / pause clicks; `update()` refreshes the menu label
+/// on its next frame (when the window is shown again after being hidden).
 static TRAY_AUTOSTART_CHANGED: AtomicBool = AtomicBool::new(false);
+static TRAY_PAUSE_CHANGED: AtomicBool = AtomicBool::new(false);
+
+/// Pause state and its watcher handle are shared with the tray click thread,
+/// which runs even while the main window is hidden in the tray.
+static PAUSED: AtomicBool = AtomicBool::new(false);
+static PAUSE_HANDLE: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+
+/// Live status and config names, read by the tray's "guarded processes" dialog.
+static STATUS_SINK: Mutex<Option<StatusSink>> = Mutex::new(None);
+static GUARDED_NAMES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Tray menu items contain `Rc` and cannot move into the event handler closure;
+/// the handler records changes and `update()` refreshes their labels.
+static TRAY_LANG_EN: AtomicBool = AtomicBool::new(false);
+
+fn is_paused() -> bool { PAUSED.load(Ordering::SeqCst) }
+
+fn set_paused_global(paused: bool) {
+    PAUSED.store(paused, Ordering::SeqCst);
+    if let Ok(guard) = PAUSE_HANDLE.lock()
+        && let Some(h) = guard.as_ref()
+    {
+        h.store(paused, Ordering::SeqCst);
+    }
+}
+
+fn pause_menu_text(paused: bool, s: &ui_strings::Str) -> &'static str {
+    if paused { s.tray_resume } else { s.tray_pause }
+}
+
+/// One line per guarded entry, with live status and PID (or "-" when unknown).
+fn format_guarded_processes(
+    names: &[String],
+    statuses: &[EntryStatus],
+    paused: bool,
+    s: &ui_strings::Str,
+) -> String {
+    if names.is_empty() { return s.tray_guarded_empty.to_string(); }
+    let mut lines = Vec::with_capacity(names.len() + 1);
+    if paused { lines.push(s.tray_paused_note.to_string()); }
+    for (i, name) in names.iter().enumerate() {
+        let st = statuses.get(i);
+        let state = if paused { s.paused }
+            else if st.map(|x| x.running).unwrap_or(false) { s.running }
+            else { s.stopped };
+        let pid = st.and_then(|x| x.pid).map(|v| v.to_string()).unwrap_or_else(|| "-".into());
+        lines.push(format!("{}  —  {}  (PID {})", name, state, pid));
+    }
+    lines.join("\n")
+}
 
 /// Fill two `{}` placeholders in order. `str::replace` would fill both with the first value.
 fn fill2(template: &str, first: &str, second: &str) -> String {
@@ -199,6 +249,8 @@ struct AddDialog {
 struct TrayState {
     _icon: TrayIcon,
     show: MenuItem,
+    pause: MenuItem,
+    guarded: MenuItem,
     autostart: MenuItem,
     quit: MenuItem,
 }
@@ -215,8 +267,6 @@ struct GuardianApp {
     add: AddDialog,
     watcher_stop: Option<Arc<AtomicBool>>,
     config_tx: Option<engine::ConfigSender>,
-    pause_handle: Option<Arc<AtomicBool>>,
-    paused: bool,
     autostart: bool,
     toast: Option<String>,
     toast_at: std::time::Instant,
@@ -239,7 +289,7 @@ impl GuardianApp {
         let mut app = Self {
             configs: Vec::new(), statuses: Vec::new(), crashes: Vec::new(),
             sink: Arc::new(Mutex::new(Vec::new())), selected: None, add: AddDialog::default(),
-            watcher_stop: None, config_tx: None, pause_handle: None, paused: false,
+            watcher_stop: None, config_tx: None,
             autostart: engine::task_installed(), toast: None, toast_at: std::time::Instant::now(),
             last_crash_refresh: std::time::Instant::now(),
             last_config_check: std::time::Instant::now(),
@@ -248,7 +298,9 @@ impl GuardianApp {
             lang: st.lang, theme: st.theme, font_installed: false,
             about_open: false, search: String::new(), quitting: false, view: View::Overview,
         };
+        if let Ok(mut sink) = STATUS_SINK.lock() { *sink = Some(app.sink.clone()); }
         app.load();
+        app.sync_guarded_names();
         app.spawn_watcher();
         app
     }
@@ -293,6 +345,7 @@ impl GuardianApp {
             }
         }
         self.selected = None;
+        self.sync_guarded_names();
         self.apply_config();
         self.set_toast(strings(self.lang).toast_config_reloaded.to_string());
     }
@@ -483,7 +536,7 @@ impl GuardianApp {
                         let status = self.statuses.get(*idx);
                         if ui.selectable_label(self.selected == Some(*idx), &cfg.name).clicked() { self.selected = Some(*idx); }
                         let is_running = status.map(|x| x.running).unwrap_or(false);
-                        let (label, color) = if self.paused { (s.paused, p.amber) }
+                        let (label, color) = if is_paused() { (s.paused, p.amber) }
                             else if is_running { (s.running, p.green) }
                             else { (s.stopped, p.red) };
                         ui.horizontal(|ui| {
@@ -578,6 +631,13 @@ impl GuardianApp {
         save_settings(&Settings { lang: self.lang, theme: self.theme });
     }
 
+    /// Publish guarded entry names for the tray's process list dialog.
+    fn sync_guarded_names(&self) {
+        if let Ok(mut names) = GUARDED_NAMES.lock() {
+            *names = self.configs.iter().map(|c| c.name.clone()).collect();
+        }
+    }
+
     fn spawn_watcher(&mut self) {
         if let Some(stop) = &self.watcher_stop { stop.store(true, Ordering::SeqCst); }
         let _ = engine::init_logs(&log_path(), &crash_path());
@@ -585,10 +645,9 @@ impl GuardianApp {
         let (mut watcher, tx) = Watcher::new(&config, self.sink.clone());
         self.watcher_stop = Some(watcher.stop_handle());
         self.config_tx = Some(tx);
-        self.pause_handle = Some(watcher.pause_handle());
-        if self.paused {
-            if let Some(h) = &self.pause_handle { h.store(true, Ordering::SeqCst); }
-        }
+        let pause_handle = watcher.pause_handle();
+        pause_handle.store(is_paused(), Ordering::SeqCst);
+        if let Ok(mut handle) = PAUSE_HANDLE.lock() { *handle = Some(pause_handle); }
         std::thread::spawn(move || watcher.run());
     }
 
@@ -618,7 +677,7 @@ impl GuardianApp {
         self.configs.push(cfg);
         self.add.open = false;
         self.add.name.clear(); self.add.command.clear(); self.add.args.clear();
-        self.persist(); self.apply_config();
+        self.persist(); self.sync_guarded_names(); self.apply_config();
         self.set_toast(st.toast_added.to_string());
     }
 
@@ -638,7 +697,7 @@ impl GuardianApp {
         }
         self.configs.push(cfg);
         self.add.open = false; self.add.selected = None;
-        self.persist(); self.apply_config();
+        self.persist(); self.sync_guarded_names(); self.apply_config();
         self.set_toast(st.toast_adopted.to_string());
     }
 
@@ -646,15 +705,16 @@ impl GuardianApp {
         if let Some(idx) = self.selected {
             if idx < self.configs.len() { self.configs.remove(idx); }
             self.selected = None;
-            self.persist(); self.apply_config();
+            self.persist(); self.sync_guarded_names(); self.apply_config();
             self.set_toast(strings(self.lang).toast_removed.to_string());
         }
     }
 
     fn toggle_pause(&mut self) {
-        self.paused = !self.paused;
-        if let Some(h) = &self.pause_handle { h.store(self.paused, Ordering::SeqCst); }
-        self.set_toast(if self.paused {
+        let paused = !is_paused();
+        set_paused_global(paused);
+        self.update_tray_labels();
+        self.set_toast(if paused {
             strings(self.lang).toast_paused.to_string()
         } else {
             strings(self.lang).toast_resumed.to_string()
@@ -712,6 +772,7 @@ impl GuardianApp {
 
     fn set_lang(&mut self, lang: Lang, ctx: &egui::Context) {
         self.lang = lang;
+        TRAY_LANG_EN.store(lang == Lang::En, Ordering::SeqCst);
         self.font_installed = false;
         self.persist_settings();
         ctx.request_repaint();
@@ -733,7 +794,7 @@ impl GuardianApp {
         ui.horizontal(|ui| {
             if Self::icon_button(ui, ui::Icon::Plus, s.add_button, p.ink) { self.add.open = true; self.add.processes_loaded = false; }
             if ui.button(s.remove_button).clicked() { self.remove_selected(); }
-            let label = if self.paused { s.resume_button } else { s.pause_button };
+            let label = if is_paused() { s.resume_button } else { s.pause_button };
             if ui.button(label).clicked() { self.toggle_pause(); }
             if ui.button(s.menu_restart_all).clicked() { self.restart_all(); }
             ui.add_space(6.0);
@@ -760,7 +821,7 @@ impl GuardianApp {
                     let status = self.statuses.get(idx);
                     if ui.selectable_label(self.selected == Some(idx), &cfg.name).clicked() { self.selected = Some(idx); }
                     let is_running = status.map(|x| x.running).unwrap_or(false);
-                    let (label, color) = if self.paused { (s.paused, p.amber) }
+                    let (label, color) = if is_paused() { (s.paused, p.amber) }
                         else if is_running { (s.running, p.green) }
                         else { (s.stopped, p.red) };
                     ui.horizontal(|ui| {
@@ -837,6 +898,8 @@ impl GuardianApp {
         let s = strings(self.lang);
         if let Some(tray) = &self.tray {
             tray.show.set_text(s.tray_show);
+            tray.pause.set_text(pause_menu_text(is_paused(), s));
+            tray.guarded.set_text(s.tray_guarded);
             tray.autostart.set_text(if self.autostart { s.tray_autostart_on } else { s.tray_autostart_off });
             tray.quit.set_text(s.tray_quit);
         }
@@ -931,10 +994,10 @@ impl eframe::App for GuardianApp {
         // Tray menu events are handled directly by a background callback thread
         // (see install_tray_handler): once the window is hidden, this update loop
         // stalls entirely, so menu clicks cannot be processed here.
-        if TRAY_AUTOSTART_CHANGED.swap(false, Ordering::SeqCst) {
-            self.autostart = engine::task_installed();
-            self.update_tray_labels();
-        }
+        let auto_changed = TRAY_AUTOSTART_CHANGED.swap(false, Ordering::SeqCst);
+        let pause_changed = TRAY_PAUSE_CHANGED.swap(false, Ordering::SeqCst);
+        if auto_changed { self.autostart = engine::task_installed(); }
+        if auto_changed || pause_changed { self.update_tray_labels(); }
 
         // Keyboard shortcuts advertised in the menu: Ctrl+N add, Del remove, Esc close dialogs.
         // Skip Del while a text field has focus so editing is never swallowed.
@@ -1035,7 +1098,7 @@ impl eframe::App for GuardianApp {
                     }
                     ui.spacing_mut().item_spacing.x = spacing;
                     ui.add_space(10.0);
-                    let dot = if self.paused { p.amber } else { p.green };
+                    let dot = if is_paused() { p.amber } else { p.green };
                     ui.horizontal(|ui| {
                         let (r, _) = ui.allocate_exact_size(egui::vec2(7.0, 7.0), egui::Sense::hover());
                         ui.painter().circle_filled(r.center(), 3.5, dot);
@@ -1110,7 +1173,7 @@ impl eframe::App for GuardianApp {
                     if menu_item(ui, s.menu_quit, "Alt+F4") { self.quit(ctx); }
                 });
                 ui.menu_button(s.menu_guard, |ui| {
-                    let label = if self.paused { s.menu_resume } else { s.menu_pause };
+                    let label = if is_paused() { s.menu_resume } else { s.menu_pause };
                     if ui.button(label).clicked() { self.toggle_pause(); ui.close_menu(); }
                     if ui.button(s.menu_restart_all).clicked() { self.restart_all(); ui.close_menu(); }
                     ui.separator();
@@ -1146,7 +1209,7 @@ impl eframe::App for GuardianApp {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(s.status_bar).size(11.0).color(p.muted));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if self.paused {
+                    if is_paused() {
                         ui.label(egui::RichText::new(s.paused).color(p.amber).strong());
                     } else {
                         ui.label(egui::RichText::new(s.running).color(p.green).strong());
@@ -1187,7 +1250,7 @@ impl eframe::App for GuardianApp {
                         self.add.open = true;
                         self.add.processes_loaded = false;
                     }
-                    let pause_label = if self.paused { s.resume_button } else { s.pause_all };
+                    let pause_label = if is_paused() { s.resume_button } else { s.pause_all };
                     if ui.button(egui::RichText::new(pause_label).size(12.0)).clicked() { self.toggle_pause(); }
                 });
             });
@@ -1210,7 +1273,7 @@ impl eframe::App for GuardianApp {
             ui.horizontal(|ui| {
                 if Self::icon_button(ui, ui::Icon::Plus, s.add_button, p.ink) { self.add.open = true; self.add.processes_loaded = false; }
                 if ui.button(s.remove_button).clicked() { self.remove_selected(); }
-                let pause_label = if self.paused { s.resume_button } else { s.pause_button };
+                let pause_label = if is_paused() { s.resume_button } else { s.pause_button };
                 if ui.button(pause_label).clicked() { self.toggle_pause(); }
                 if ui.button(s.menu_restart_all).clicked() { self.restart_all(); }
                 let auto_label = if self.autostart { s.autostart_on } else { s.autostart_off };
@@ -1412,6 +1475,8 @@ fn make_tray_icon() -> tray_icon::Icon {
 
 /// Stable tray menu IDs so the background click handler can recognize each item.
 const TRAY_SHOW: &str = "guardian.tray.show";
+const TRAY_PAUSE: &str = "guardian.tray.pause";
+const TRAY_GUARDED: &str = "guardian.tray.guarded";
 const TRAY_AUTOSTART: &str = "guardian.tray.autostart";
 const TRAY_QUIT: &str = "guardian.tray.quit";
 
@@ -1419,22 +1484,59 @@ fn build_tray(lang: Lang) -> Option<TrayState> {
     let s = strings(lang);
     let menu = Menu::new();
     let show = MenuItem::with_id(TRAY_SHOW, s.tray_show, true, None);
+    let pause = MenuItem::with_id(TRAY_PAUSE, pause_menu_text(is_paused(), s), true, None);
+    let guarded = MenuItem::with_id(TRAY_GUARDED, s.tray_guarded, true, None);
     let auto_label = if engine::task_installed() { s.tray_autostart_on } else { s.tray_autostart_off };
     let autostart = MenuItem::with_id(TRAY_AUTOSTART, auto_label, true, None);
     let quit = MenuItem::with_id(TRAY_QUIT, s.tray_quit, true, None);
-    menu.append(&show).ok()?; menu.append(&autostart).ok()?; menu.append(&quit).ok()?;
+    menu.append(&show).ok()?;
+    menu.append(&pause).ok()?;
+    menu.append(&PredefinedMenuItem::separator()).ok()?;
+    menu.append(&guarded).ok()?;
+    menu.append(&autostart).ok()?;
+    menu.append(&quit).ok()?;
+    TRAY_LANG_EN.store(lang == Lang::En, Ordering::SeqCst);
     let icon = TrayIconBuilder::new().with_tooltip(s.app_title).with_icon(make_tray_icon())
-        .with_menu(Box::new(menu)).build().ok()?;
-    Some(TrayState { _icon: icon, show, autostart, quit })
+        .with_menu(Box::new(menu)).with_menu_on_left_click(false).build().ok()?;
+    Some(TrayState { _icon: icon, show, pause, guarded, autostart, quit })
 }
 
 /// Handle tray clicks on the menu event thread, independent of egui's update loop.
 /// `update()` stops running while the window is hidden in the tray, so acting there
 /// makes "Show"/"Quit" appear dead. These actions touch only globals / Win32 calls.
 fn install_tray_handler() {
+    // Left click shows the window; the context menu stays on right click only.
+    TrayIconEvent::set_event_handler(Some(|event: TrayIconEvent| {
+        if let TrayIconEvent::Click {
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Up,
+            ..
+        } = event
+        {
+            show_main_window();
+        }
+    }));
     MenuEvent::set_event_handler(Some(move |event: tray_icon::menu::MenuEvent| {
         match event.id.as_ref() {
             TRAY_SHOW => show_main_window(),
+            TRAY_PAUSE => {
+                set_paused_global(!is_paused());
+                TRAY_PAUSE_CHANGED.store(true, Ordering::SeqCst);
+            }
+            TRAY_GUARDED => {
+                let s = strings(if TRAY_LANG_EN.load(Ordering::SeqCst) { Lang::En } else { Lang::Zh });
+                let names = GUARDED_NAMES.lock().ok().map(|g| g.clone()).unwrap_or_default();
+                let statuses = STATUS_SINK.lock().ok()
+                    .and_then(|g| g.as_ref().and_then(|sink| sink.lock().ok().map(|v| v.clone())))
+                    .unwrap_or_default();
+                let body = format_guarded_processes(&names, &statuses, is_paused(), s);
+                MessageDialog::new()
+                    .set_title(s.tray_guarded_title)
+                    .set_description(body)
+                    .set_level(MessageLevel::Info)
+                    .set_buttons(MessageButtons::Ok)
+                    .show();
+            }
             TRAY_AUTOSTART => {
                 if engine::task_installed() {
                     let _ = engine::uninstall_task();
@@ -1633,7 +1735,9 @@ fn main() -> eframe::Result<()> {
 
 #[cfg(test)]
 mod close_tests {
-    use super::{fill2, format_duration, format_hms, should_minimize_to_tray};
+    use super::{fill2, format_duration, format_guarded_processes, format_hms,
+                pause_menu_text, should_minimize_to_tray};
+    use crate::ui_strings::{Lang, strings};
 
     #[test]
     fn duration_formats_match_prototype() {
@@ -1699,5 +1803,29 @@ mod close_tests {
         assert!(!should_minimize_to_tray(true, true));  // tray/menu Quit -> exit
         assert!(!should_minimize_to_tray(false, false)); // no request -> nothing
         assert!(!should_minimize_to_tray(false, true));  // quitting set, no request yet
+    }
+
+    #[test]
+    fn tray_pause_label_tracks_pause_state() {
+        let zh = strings(Lang::Zh);
+        assert_eq!(pause_menu_text(false, zh), "暂停守护");
+        assert_eq!(pause_menu_text(true, zh), "开启守护");
+    }
+
+    #[test]
+    fn guarded_processes_list_status_pid_and_pause() {
+        use super::EntryStatus;
+        let s = strings(Lang::Zh);
+        assert_eq!(format_guarded_processes(&[], &[], false, s), "当前没有守护项");
+        let names = vec!["App A".into(), "App B".into()];
+        let statuses = vec![
+            EntryStatus { running: true, pid: Some(123), restarts: 0, last_exit: None, uptime_secs: 10, restarting: false },
+            EntryStatus { running: false, pid: None, restarts: 1, last_exit: None, uptime_secs: 0, restarting: false },
+        ];
+        let body = format_guarded_processes(&names, &statuses, false, s);
+        assert_eq!(body, "App A  —  运行中  (PID 123)\nApp B  —  已停止  (PID -)");
+        let paused = format_guarded_processes(&names, &statuses, true, s);
+        assert!(paused.starts_with("守护已暂停\n"));
+        assert!(paused.contains("App A  —  已暂停  (PID 123)"));
     }
 }

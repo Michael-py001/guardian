@@ -26,8 +26,9 @@ window, tray icon, no runtime to install.
   restarts.
 - Crash history panel with counts and a clear-history action.
 - Open the data folder / log file straight from the File menu.
-- System-tray icon with **Show window / Autostart / Exit**; closing the window
-  hides it to the tray and keeps guarding.
+- System-tray icon with **Show window / Pause or Resume guarding / Show guarded
+  processes / Autostart / Exit**; closing the window hides it to the tray and
+  keeps guarding.
 - Logon autostart toggle (Windows scheduled task, runs in your desktop session).
 - Exponential backoff: 1s → 2s → 4s … capped at 30s, reset after a healthy run.
 - Config hot reload: hand-edit `guardian.toml` and Guardian picks up changes
@@ -99,8 +100,8 @@ folder), not `C:\Program Files`, so Guardian can save these files.
   backoff resets — closing a long-running app normally is not a crash loop.
 - A process adopted from the running-process list is treated as healthy on its
   first observed exit (its true age is unknown).
-- Clicking the window's X hides it to the tray; Guardian keeps running. Use the
-  tray's **Show window** to bring it back, or **Exit** to stop guarding. Exiting
+- Clicking the window's X hides it to the tray; Guardian keeps running. Left-click
+  the tray icon to bring the window back, right-click for the menu. Exiting
   Guardian leaves every guarded process running; it never terminates the apps it
   was watching, whether started or adopted.
 
@@ -133,7 +134,7 @@ MIT — see [LICENSE](LICENSE).
 - **中文 / English 一键切换**、**浅色 / 深色主题**，都会记住，下次启动保持。
 - 崩溃历史：次数统计、可展开查看、可一键清空。
 - 从「文件」菜单直接打开数据目录与日志文件。
-- 托盘图标：**显示窗口 / 开机自启 / 退出**；关闭窗口只是缩到托盘，守护继续。
+- 托盘图标：**显示窗口 / 暂停守护 · 开启守护 / 显示守护中的进程 / 开机自启 / 退出**；关闭窗口只是缩到托盘，守护继续。
 - 开机自启开关（Windows 计划任务，运行在桌面会话）。
 - 指数退避：1s → 2s → 4s … 封顶 30s，健康运行后重置。
 - 配置热重载：手改 `guardian.toml` 后 1 秒内自动生效，无需重启。
@@ -187,7 +188,7 @@ Guardian 是便携应用：配置、日志、崩溃历史都放在 **exe 同目�
 - 每 250 ms 检查一次守护进程。意外退出时按递增退避重启（1s → 2s → 4s … 封顶 30s）。
 - 若进程存活至少 60 秒，视为健康并重置退避——正常关闭长跑程序不算崩溃循环。
 - 从运行进程列表接管的程序，首次退出按健康处理（真实存活时长未知）。
-- 点窗口 X 只是缩到托盘，守护继续。用托盘 **Show window** 恢复，**Exit** 只是停止守护；退出 Guardian 不会结束任何被守护的进程，无论它是 Guardian 启动的还是接管的。
+- 点窗口 X 只是缩到托盘，守护继续。左键单击托盘图标恢复窗口，右键弹出菜单；**退出** 只是停止守护，不会结束任何被守护的进程，无论它是 Guardian 启动的还是接管的。
 
 ### 局限
 
